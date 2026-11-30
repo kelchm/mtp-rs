@@ -892,7 +892,12 @@ impl Transport for NusbTransport {
     async fn send_bulk(&self, data: &[u8]) -> Result<(), crate::PtpError> {
         let mut ep = self.bulk_out.lock().await;
         settle_out(&mut ep, self.timeout).await;
-        transfer_out(&mut ep, data.to_vec().into(), self.timeout).await
+        let max_packet_size = ep.max_packet_size();
+        transfer_out(&mut ep, data.to_vec().into(), self.timeout).await?;
+        if needs_trailing_zlp(data.len(), max_packet_size) {
+            transfer_out(&mut ep, Buffer::new(0), self.timeout).await?;
+        }
+        Ok(())
     }
 
     async fn send_bulk_streaming(&self, chunks: BulkStream<'_>) -> Result<(), crate::PtpError> {
@@ -934,10 +939,10 @@ impl Transport for NusbTransport {
 
             // If the final transfer was a multiple of max_packet_size, send ZLP
             // so the device sees a short packet delimiter.
-            if final_len % max_packet_size == 0 {
+            if needs_trailing_zlp(final_len, max_packet_size) {
                 transfer_out(&mut ep, Buffer::new(0), self.timeout).await?;
             }
-        } else if total_sent > 0 && total_sent.is_multiple_of(max_packet_size) {
+        } else if needs_trailing_zlp(total_sent, max_packet_size) {
             // All data fit in full transfers. Send ZLP to terminate.
             transfer_out(&mut ep, Buffer::new(0), self.timeout).await?;
         }
@@ -1427,6 +1432,17 @@ fn align_to_packet_size(size: usize, packet_size: usize) -> usize {
     }
 }
 
+/// Whether a completed USB bulk OUT transfer of `len` bytes needs a trailing
+/// zero-length packet (ZLP) so the device sees end-of-transfer.
+///
+/// Per USB 2.0 §5.8.3 / Still Image Capture §7.1.1, a transfer whose length is
+/// a non-zero exact multiple of `wMaxPacketSize` ends on a full packet and must
+/// be terminated by a ZLP. An explicit empty send (`len == 0`, used by
+/// `end_send_phase`) already *is* a ZLP and must not be followed by a second one.
+fn needs_trailing_zlp(len: usize, max_packet_size: usize) -> bool {
+    len > 0 && max_packet_size > 0 && len.is_multiple_of(max_packet_size)
+}
+
 /// Whether one drained bulk read is the Response container that closes the transaction.
 ///
 /// A response is 12–32 bytes and arrives as its own short read, with a length field
@@ -1747,6 +1763,31 @@ mod tests {
         // Zero packet_size edge case
         assert_eq!(align_to_packet_size(0, 0), 1);
         assert_eq!(align_to_packet_size(100, 0), 100);
+    }
+
+    #[test]
+    fn test_needs_trailing_zlp() {
+        // Explicit ZLP (0 bytes) must not trigger a second ZLP.
+        assert!(!needs_trailing_zlp(0, 512));
+        assert!(!needs_trailing_zlp(0, 1024));
+        // Command and 12-byte PTP headers are never exact packet multiples.
+        assert!(!needs_trailing_zlp(12, 512));
+        assert!(!needs_trailing_zlp(16, 64));
+        // Exact multiples on USB 2.0 (512 B), USB 3.0 (1024 B), and USB 1.1 (64 B).
+        assert!(needs_trailing_zlp(512, 512));
+        assert!(needs_trailing_zlp(16_384, 512));
+        assert!(needs_trailing_zlp(65_536, 512));
+        assert!(needs_trailing_zlp(1024, 1024));
+        assert!(needs_trailing_zlp(64, 64));
+        // Non-multiples already end on a short packet.
+        assert!(!needs_trailing_zlp(511, 512));
+        assert!(!needs_trailing_zlp(513, 512));
+        assert!(!needs_trailing_zlp(13_337, 512));
+        assert!(!needs_trailing_zlp(16_385, 512));
+        assert!(!needs_trailing_zlp(65_537, 512));
+        assert!(!needs_trailing_zlp(512, 1024));
+        // Defensive zero max_packet_size guard.
+        assert!(!needs_trailing_zlp(512, 0));
     }
 
     #[test]

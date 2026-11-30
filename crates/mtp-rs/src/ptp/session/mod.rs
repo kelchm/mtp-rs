@@ -1752,7 +1752,9 @@ mod tests {
     #[tokio::test]
     async fn test_execute_with_send_stream_split_header_data() {
         // With split mode enabled, the header is sent first as its own bulk
-        // transfer and then each non-empty chunk is sent as its own transfer.
+        // transfer and the streamed payload goes through `send_bulk_streaming`
+        // as one continuous transfer (so real USB transports align writes to
+        // wMaxPacketSize and append a trailing ZLP on exact packet multiples).
         use bytes::Bytes;
         use futures::stream;
 
@@ -1779,9 +1781,9 @@ mod tests {
             .await
             .unwrap();
 
-        // OpenSession (1) + command (1) + header (1) + chunk1 (1) + chunk2 (1) = 5.
+        // OpenSession (1) + command (1) + header (1) + streamed payload (1) = 4.
         let sends = mock.get_sends();
-        assert_eq!(sends.len(), 5);
+        assert_eq!(sends.len(), 4);
 
         // Third send is the bare 12-byte header reporting the full container length.
         let header = &sends[2];
@@ -1791,15 +1793,14 @@ mod tests {
             HEADER_SIZE + total_size as usize
         );
 
-        // Fourth and fifth sends are the raw chunks, no extra framing.
-        assert_eq!(sends[3], &[0xAA, 0xBB]);
-        assert_eq!(sends[4], &[0xCC, 0xDD]);
+        // Fourth send is the combined raw payload from send_bulk_streaming, no extra framing.
+        assert_eq!(sends[3], &[0xAA, 0xBB, 0xCC, 0xDD]);
     }
 
     #[tokio::test]
     async fn test_execute_with_send_stream_split_skips_empty_chunks() {
-        // Empty chunks in split mode must not be sent as zero-length bulk
-        // transfers (which some devices treat as end-of-transfer markers).
+        // Empty chunks in split mode must not produce spurious zero-length bulk
+        // transfers (which devices treat as end-of-transfer markers).
         use bytes::Bytes;
         use futures::stream;
 
@@ -1812,7 +1813,7 @@ mod tests {
 
         let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
             Ok(Bytes::from_static(&[0xAA])),
-            Ok(Bytes::new()), // empty, should be skipped
+            Ok(Bytes::new()), // empty, should be ignored
             Ok(Bytes::from_static(&[0xBB])),
         ];
         let total_size = 2u64;
@@ -1827,13 +1828,146 @@ mod tests {
             .await
             .unwrap();
 
-        // OpenSession + command + header + chunk1 + chunk3 = 5 (the empty
-        // chunk in the middle must not produce a send).
+        // OpenSession + command + header + continuous payload = 4.
         let sends = mock.get_sends();
-        assert_eq!(sends.len(), 5);
+        assert_eq!(sends.len(), 4);
         assert_eq!(sends[2].len(), HEADER_SIZE);
-        assert_eq!(sends[3], &[0xAA]);
-        assert_eq!(sends[4], &[0xBB]);
+        assert_eq!(sends[3], &[0xAA, 0xBB]);
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_send_stream_split_uses_send_bulk_streaming_and_skips_empty_total() {
+        use crate::transport::BulkStream;
+        use bytes::Bytes;
+        use futures::{stream, StreamExt};
+        use std::sync::Mutex as StdMutex;
+
+        struct RecordingTransport {
+            bulk_sends: StdMutex<Vec<Vec<u8>>>,
+            stream_sends: StdMutex<Vec<Vec<u8>>>,
+            responses: StdMutex<std::collections::VecDeque<Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for RecordingTransport {
+            async fn send_bulk(&self, data: &[u8]) -> Result<(), Error> {
+                self.bulk_sends.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+
+            async fn send_bulk_streaming(&self, mut chunks: BulkStream<'_>) -> Result<(), Error> {
+                let mut buf = Vec::new();
+                while let Some(chunk) = chunks.next().await {
+                    buf.extend_from_slice(&chunk.map_err(Error::Io)?);
+                }
+                self.stream_sends.lock().unwrap().push(buf);
+                Ok(())
+            }
+
+            async fn receive_bulk(&self, _max_size: usize) -> Result<Vec<u8>, Error> {
+                Ok(self.responses.lock().unwrap().pop_front().unwrap())
+            }
+
+            async fn receive_interrupt(&self) -> Result<Vec<u8>, Error> {
+                Err(Error::NoDevice)
+            }
+
+            async fn cancel_transfer(
+                &self,
+                _tx_id: u32,
+                _idle_timeout: std::time::Duration,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let rec = Arc::new(RecordingTransport {
+            bulk_sends: StdMutex::new(Vec::new()),
+            stream_sends: StdMutex::new(Vec::new()),
+            responses: StdMutex::new(std::collections::VecDeque::from(vec![
+                ok_response(0), // OpenSession
+                ok_response(1), // 65,536-byte split send
+                ok_response(2), // 0-byte split send
+            ])),
+        });
+        let transport: Arc<dyn Transport> = rec.clone();
+        let session = PtpSession::open(transport, 1).await.unwrap();
+        session.set_split_header_data(true);
+
+        // Exact 512-byte multiple across unaligned chunks must go through a single
+        // send_bulk_streaming call after the 12-byte header send_bulk call.
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from(vec![0x11; 16_384])),
+            Ok(Bytes::from(vec![0x22; 1_000])),
+            Ok(Bytes::from(vec![0x33; 48_152])),
+        ];
+        session
+            .execute_with_send_stream(OperationCode::SendObject, &[], 65_536, stream::iter(chunks))
+            .await
+            .unwrap();
+
+        {
+            let bulk = rec.bulk_sends.lock().unwrap();
+            let streamed = rec.stream_sends.lock().unwrap();
+            // OpenSession + SendObject cmd + 12-byte header.
+            assert_eq!(bulk.len(), 3);
+            assert_eq!(bulk[2].len(), HEADER_SIZE);
+            assert_eq!(
+                unpack_u32(&bulk[2][0..4]).unwrap(),
+                HEADER_SIZE as u32 + 65_536
+            );
+            assert_eq!(streamed.len(), 1);
+            assert_eq!(streamed[0].len(), 65_536);
+            assert!(streamed[0][..16_384].iter().all(|&b| b == 0x11));
+            assert!(streamed[0][16_384..17_384].iter().all(|&b| b == 0x22));
+            assert!(streamed[0][17_384..].iter().all(|&b| b == 0x33));
+        }
+
+        // Zero-byte split send must send only the 12-byte header and not call send_bulk_streaming.
+        session
+            .execute_with_send_stream(OperationCode::SendObject, &[], 0, stream::empty())
+            .await
+            .unwrap();
+
+        let bulk = rec.bulk_sends.lock().unwrap();
+        let streamed = rec.stream_sends.lock().unwrap();
+        // + SendObject cmd + 12-byte header (total 5), still only 1 streaming call.
+        assert_eq!(bulk.len(), 5);
+        assert_eq!(bulk[4].len(), HEADER_SIZE);
+        assert_eq!(unpack_u32(&bulk[4][0..4]).unwrap(), HEADER_SIZE as u32);
+        assert_eq!(streamed.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_execute_with_send_exact_packet_multiple_split_and_combined() {
+        // Split mode with a 512-byte payload sends a 12-byte header followed by a single
+        // 512-byte bulk transfer; combined mode with a 500-byte payload sends a single
+        // 512-byte container. Both reach `Transport::send_bulk` as exact 512-byte transfers
+        // so `NusbTransport::send_bulk` appends the trailing ZLP.
+        let (transport, mock) = mock_transport();
+        mock.queue_response(ok_response(0)); // OpenSession
+        mock.queue_response(ok_response(1)); // split 512 B
+        mock.queue_response(ok_response(2)); // combined 500 B -> 512 B container
+
+        let session = PtpSession::open(transport, 1).await.unwrap();
+        session.set_split_header_data(true);
+        session
+            .execute_with_send(OperationCode::SendObject, &[], &vec![0xAB; 512])
+            .await
+            .unwrap();
+
+        session.set_split_header_data(false);
+        session
+            .execute_with_send(OperationCode::SendObject, &[], &vec![0xCD; 500])
+            .await
+            .unwrap();
+
+        let sends = mock.get_sends();
+        // OpenSession (0) + cmd1 (1) + header1 (2) + payload1 (3) + cmd2 (4) + container2 (5)
+        assert_eq!(sends.len(), 6);
+        assert_eq!(sends[2].len(), HEADER_SIZE);
+        assert_eq!(sends[3].len(), 512);
+        assert_eq!(sends[5].len(), 512);
     }
 
     #[tokio::test]

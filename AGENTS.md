@@ -226,6 +226,7 @@ of it. It reads the version in `Cargo.toml`: a deliberate break passes once the 
   `TransferError::Unknown`. `is_disconnect` in `transport/nusb.rs` folds both into `PtpError::Disconnected`; any site
   that classifies a `TransferError` must ask it rather than match `TransferError::Disconnected` (Pixel 9 Pro XL, macOS
   27.0.1, cable pulled mid-upload, 2026-10-30, #53).
+- **macOS leaves driverless vendor-class devices (`bDeviceClass = 0xFF`) unconfigured on attach**: `AppleUSBHostCompositeDevice` has no matching personality for class `0xFF`, so freshly attached devices can stay at `bConfigurationValue == 0` with no `IOUSBHostInterface` children. `nusb`'s `active_configuration()` then fails before #4's `claim_interface` → `SetConfiguration` retry runs. On macOS, `open_with_timeout` confirms `GET_CONFIGURATION == [0]`, selects a non-zero cached configuration descriptor matching the two-pass interface picker, and lets the `claim_interface` `NotFound` fallback issue `set_configuration(configuration_value)` (instead of hardcoded `1`). Discovery (`list_mtp_devices`) still checks `active_configuration()` only, so these devices require `known_devices` (macOS 26.5.2, 2026-11-29).
 
 ## Testing
 

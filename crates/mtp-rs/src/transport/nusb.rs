@@ -4,6 +4,8 @@ use super::{BulkStream, Transport};
 use async_trait::async_trait;
 use futures::lock::Mutex;
 use futures_timer::Delay;
+#[cfg(any(test, target_os = "macos"))]
+use nusb::descriptors::ConfigurationDescriptor;
 use nusb::descriptors::{InterfaceDescriptor, TransferType};
 use nusb::transfer::{
     Buffer, Bulk, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient, TransferError,
@@ -44,6 +46,9 @@ const MTP_CLASS_VENDOR: u8 = 0xFF;
 const MTP_SUBCLASS: u8 = 0x01;
 /// MTP protocol code (PTP).
 const MTP_PROTOCOL: u8 = 0x01;
+/// USB 2.0 §9.4.2 standard GET_CONFIGURATION request (`bRequest`).
+#[cfg(target_os = "macos")]
+const USB_REQ_GET_CONFIGURATION: u8 = 0x08;
 
 // USB Still Image Class (SIC) class-specific request constants.
 /// SIC Cancel Request bRequest code.
@@ -493,11 +498,87 @@ impl NusbTransport {
     /// auto-configure end up with no `IOUSBHostInterface` services published,
     /// even when the device's configuration descriptor reports otherwise.
     /// The resulting `claim_interface` error is `NotFound` (there's nothing
-    /// for nusb to claim), and the fix is to issue `SetConfiguration(1)`,
-    /// which makes IOKit publish the interface objects.
+    /// for nusb to claim), and the fix is to issue `SetConfiguration` for the
+    /// selected configuration, which makes IOKit publish the interface objects.
     #[cfg(target_os = "macos")]
     fn is_interface_unpublished(e: &nusb::Error) -> bool {
         matches!(e.kind(), nusb::ErrorKind::NotFound)
+    }
+
+    /// Confirm via USB 2.0 `GET_CONFIGURATION` that a device is genuinely in
+    /// the unconfigured Address state (`bConfigurationValue == 0`).
+    ///
+    /// `nusb::Device::active_configuration()` also fails if the device is
+    /// already configured to a value whose descriptor failed to cache, or if
+    /// `nusb`'s own `GetConfiguration` query errored at open and defaulted to
+    /// `0`. Confirming `[0]` ensures we never call `SetConfiguration` on an
+    /// already-configured device.
+    #[cfg(target_os = "macos")]
+    async fn is_device_unconfigured(device: &nusb::Device, timeout: Duration) -> bool {
+        matches!(
+            device
+                .control_in(
+                    nusb::transfer::ControlIn {
+                        control_type: ControlType::Standard,
+                        recipient: Recipient::Device,
+                        request: USB_REQ_GET_CONFIGURATION,
+                        value: 0,
+                        index: 0,
+                        length: 1,
+                    },
+                    timeout.clamp(Duration::from_millis(1), Duration::from_secs(1)),
+                )
+                .await
+                .as_deref(),
+            Ok([0])
+        )
+    }
+
+    /// Pick a non-zero configuration containing a complete MTP interface from a
+    /// device's cached configuration descriptors.
+    ///
+    /// Mirrors `open_with_timeout`'s two-pass interface picker so we rank (and
+    /// require all three MTP endpoints on) the exact interface that open will
+    /// claim: explicit MTP/PTP class (`06/01/01` or `FF/01/01`) beats vendor
+    /// `0xFF`, which beats layout-only. Every candidate must have a non-zero
+    /// `bConfigurationValue`.
+    #[cfg(any(test, target_os = "macos"))]
+    fn select_mtp_configuration<'a>(
+        configs: impl IntoIterator<Item = ConfigurationDescriptor<'a>>,
+    ) -> Option<ConfigurationDescriptor<'a>> {
+        let mut best: Option<(u8, ConfigurationDescriptor<'a>)> = None;
+        for config in configs {
+            if config.configuration_value() == 0 {
+                continue;
+            }
+            let picked = config
+                .interfaces()
+                .filter_map(|iface| iface.alt_settings().next())
+                .find(Self::is_mtp_interface)
+                .or_else(|| {
+                    config
+                        .interfaces()
+                        .filter_map(|iface| iface.alt_settings().next())
+                        .find(Self::has_mtp_endpoint_layout)
+                });
+            let Some(alt) = picked.filter(Self::has_mtp_endpoint_layout) else {
+                continue;
+            };
+            let rank = if Self::is_mtp_class(alt.class(), alt.subclass(), alt.protocol()) {
+                0
+            } else if alt.class() == MTP_CLASS_VENDOR {
+                1
+            } else {
+                2
+            };
+            if rank == 0 {
+                return Some(config);
+            }
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, config));
+            }
+        }
+        best.map(|(_, config)| config)
     }
 
     /// Open a specific device and claim the MTP interface.
@@ -519,9 +600,44 @@ impl NusbTransport {
         timeout: Duration,
     ) -> Result<Self, crate::PtpError> {
         // Find the MTP interface
-        let config = device.active_configuration().map_err(|e| {
-            crate::PtpError::invalid_data(format!("Failed to get configuration: {}", e))
-        })?;
+        let config = match device.active_configuration() {
+            #[cfg(target_os = "macos")]
+            Ok(config) if config.configuration_value() != 0 => config,
+            #[cfg(not(target_os = "macos"))]
+            Ok(config) => config,
+            #[cfg(target_os = "macos")]
+            res => {
+                // On macOS, IOKit leaves driverless vendor-class devices
+                // unconfigured (`bConfigurationValue == 0`), so
+                // `active_configuration()` can fail (or match a malformed
+                // value-0 descriptor) before the `claim_interface` fallback
+                // below can run. Confirm the device is genuinely unconfigured,
+                // inspect its cached descriptors, and let the claim fallback
+                // issue `SetConfiguration` once endpoints check out.
+                let selected = if Self::is_device_unconfigured(&device, timeout).await {
+                    Self::select_mtp_configuration(device.configurations())
+                } else {
+                    None
+                };
+                selected.ok_or_else(|| match res {
+                    Err(e) => {
+                        crate::PtpError::invalid_data(format!("Failed to get configuration: {}", e))
+                    }
+                    Ok(_) => crate::PtpError::invalid_data(
+                        "Failed to get configuration: device is not configured",
+                    ),
+                })?
+            }
+            #[cfg(not(target_os = "macos"))]
+            Err(e) => {
+                return Err(crate::PtpError::invalid_data(format!(
+                    "Failed to get configuration: {}",
+                    e
+                )));
+            }
+        };
+        #[cfg(target_os = "macos")]
+        let configuration_value = config.configuration_value();
 
         let mut mtp_interface_number = None;
         let mut bulk_in_addr = None;
@@ -582,13 +698,15 @@ impl NusbTransport {
         // Claim the interface
         //
         // macOS: IOKit doesn't publish interface services for vendor-class /
-        // class-0 devices with no matching driver. Force-set configuration 1
-        // so IOKit publishes them, then retry.
+        // class-0 devices with no matching driver (and leaves some unconfigured
+        // altogether). Set the selected configuration so IOKit publishes them,
+        // then retry.
         let interface = match blocking(device.claim_interface(interface_number)) {
             Ok(iface) => iface,
             #[cfg(target_os = "macos")]
-            Err(e) if Self::is_interface_unpublished(&e) => {
-                blocking(device.set_configuration(1)).map_err(crate::PtpError::from_nusb)?;
+            Err(e) if Self::is_interface_unpublished(&e) && configuration_value != 0 => {
+                blocking(device.set_configuration(configuration_value))
+                    .map_err(crate::PtpError::from_nusb)?;
                 blocking(device.claim_interface(interface_number))
                     .map_err(crate::PtpError::from_nusb)?
             }
@@ -1650,5 +1768,160 @@ mod tests {
 
         // Vendor-specific with non-standard subclass/protocol (e.g. Kindle ff/ff/00)
         assert!(!NusbTransport::is_mtp_class(0xFF, 0xFF, 0x00));
+    }
+
+    type TestClass = (u8, u8, u8);
+    type TestEndpoint = (u8, u8);
+
+    const CLASS_IMG_MTP: TestClass = (0x06, 0x01, 0x01);
+    const CLASS_VENDOR_MTP: TestClass = (0xFF, 0x01, 0x01);
+    const CLASS_VENDOR_CUSTOM: TestClass = (0xFF, 0xFF, 0x00);
+    const CLASS_UNSPECIFIED: TestClass = (0x00, 0x00, 0x00);
+
+    /// Build a raw USB 2.0 configuration descriptor for unit tests.
+    ///
+    /// Each interface entry is `((class, subclass, protocol), &[(endpoint_addr, bm_attributes)])`.
+    fn build_config_descriptor(
+        config_value: u8,
+        interfaces: &[(TestClass, &[TestEndpoint])],
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (idx, ((class, subclass, protocol), endpoints)) in interfaces.iter().enumerate() {
+            body.extend_from_slice(&[
+                9,                     // bLength
+                4,                     // bDescriptorType (Interface)
+                idx as u8,             // bInterfaceNumber
+                0,                     // bAlternateSetting
+                endpoints.len() as u8, // bNumEndpoints
+                *class,
+                *subclass,
+                *protocol,
+                0, // iInterface
+            ]);
+            for &(addr, attrs) in *endpoints {
+                let is_interrupt = (attrs & 0x03) == 0x03;
+                let max_packet: u16 = if is_interrupt { 64 } else { 512 };
+                let [mps_lo, mps_hi] = max_packet.to_le_bytes();
+                let interval = if is_interrupt { 16 } else { 0 };
+                body.extend_from_slice(&[
+                    7,     // bLength
+                    5,     // bDescriptorType (Endpoint)
+                    addr,  // bEndpointAddress
+                    attrs, // bmAttributes
+                    mps_lo, mps_hi, interval,
+                ]);
+            }
+        }
+        let total_len = (9 + body.len()) as u16;
+        let [len_lo, len_hi] = total_len.to_le_bytes();
+        let mut buf = vec![
+            9, // bLength
+            2, // bDescriptorType (Configuration)
+            len_lo,
+            len_hi,
+            interfaces.len() as u8, // bNumInterfaces
+            config_value,           // bConfigurationValue
+            0,                      // iConfiguration
+            0x80,                   // bmAttributes (bus-powered)
+            250,                    // bMaxPower (500 mA)
+        ];
+        buf.extend_from_slice(&body);
+        buf
+    }
+
+    #[test]
+    fn select_mtp_configuration_ranks_explicit_over_vendor_over_layout() {
+        let eps_a = [(0x81, 0x02), (0x02, 0x02), (0x83, 0x03)];
+        let eps_b = [(0x84, 0x02), (0x05, 0x02), (0x86, 0x03)];
+
+        // Explicit 06/01/01 beats earlier vendor 0xFF and layout-only 0x00 configs.
+        let layout_only = build_config_descriptor(1, &[(CLASS_UNSPECIFIED, &eps_a)]);
+        let vendor_custom = build_config_descriptor(2, &[(CLASS_VENDOR_CUSTOM, &eps_a)]);
+        let explicit_img = build_config_descriptor(3, &[(CLASS_IMG_MTP, &eps_b)]);
+        let explicit_vendor = build_config_descriptor(4, &[(CLASS_VENDOR_MTP, &eps_b)]);
+
+        let picked = NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&layout_only).unwrap(),
+            ConfigurationDescriptor::new(&vendor_custom).unwrap(),
+            ConfigurationDescriptor::new(&explicit_img).unwrap(),
+            ConfigurationDescriptor::new(&explicit_vendor).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(picked.configuration_value(), 3);
+
+        // Without an explicit 06/01/01 or FF/01/01 config, vendor 0xFF beats layout-only 0x00.
+        let picked = NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&layout_only).unwrap(),
+            ConfigurationDescriptor::new(&vendor_custom).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(picked.configuration_value(), 2);
+
+        // A lone layout-only 0x00 config (non-standard descriptor) is still selected.
+        let picked =
+            NusbTransport::select_mtp_configuration([
+                ConfigurationDescriptor::new(&layout_only).unwrap()
+            ])
+            .unwrap();
+        assert_eq!(picked.configuration_value(), 1);
+    }
+
+    #[test]
+    fn select_mtp_configuration_skips_zero_value_and_incomplete_configs() {
+        let full_eps = [(0x81, 0x02), (0x02, 0x02), (0x83, 0x03)];
+        let missing_int = [(0x81, 0x02), (0x02, 0x02)];
+
+        let zero_cfg = build_config_descriptor(0, &[(CLASS_IMG_MTP, &full_eps)]);
+        let incomplete = build_config_descriptor(1, &[(CLASS_IMG_MTP, &missing_int)]);
+        let valid = build_config_descriptor(2, &[(CLASS_UNSPECIFIED, &full_eps)]);
+
+        // Zero bConfigurationValue and incomplete interfaces alone yield None.
+        assert!(NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&zero_cfg).unwrap(),
+            ConfigurationDescriptor::new(&incomplete).unwrap(),
+        ])
+        .is_none());
+
+        // Later non-zero complete configuration is chosen.
+        let picked = NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&zero_cfg).unwrap(),
+            ConfigurationDescriptor::new(&incomplete).unwrap(),
+            ConfigurationDescriptor::new(&valid).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(picked.configuration_value(), 2);
+    }
+
+    #[test]
+    fn select_mtp_configuration_ranks_the_interface_open_will_claim() {
+        let eps_a = [(0x81, 0x02), (0x02, 0x02), (0x83, 0x03)];
+        let eps_b = [(0x84, 0x02), (0x05, 0x02), (0x86, 0x03)];
+        let missing_int = [(0x81, 0x02), (0x02, 0x02)];
+
+        // In config 1, interface 0 (vendor 0xFF) is the first match open_with_timeout's
+        // strict pass would claim — even though interface 1 is 06/01/01 — so config 2
+        // (whose first strict match is 06/01/01) wins.
+        let composite_vendor_first =
+            build_config_descriptor(1, &[(CLASS_VENDOR_CUSTOM, &eps_a), (CLASS_IMG_MTP, &eps_b)]);
+        let direct_img = build_config_descriptor(2, &[(CLASS_IMG_MTP, &eps_a)]);
+        let picked = NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&composite_vendor_first).unwrap(),
+            ConfigurationDescriptor::new(&direct_img).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(picked.configuration_value(), 2);
+
+        // In config 1, interface 0 is an incomplete 06/01/01 that open_with_timeout's
+        // strict pass would select and fail on, despite interface 1 being complete.
+        // Skip config 1 and select config 2 instead.
+        let incomplete_first =
+            build_config_descriptor(1, &[(CLASS_IMG_MTP, &missing_int), (CLASS_IMG_MTP, &eps_b)]);
+        let fallback_complete = build_config_descriptor(2, &[(CLASS_UNSPECIFIED, &eps_a)]);
+        let picked = NusbTransport::select_mtp_configuration([
+            ConfigurationDescriptor::new(&incomplete_first).unwrap(),
+            ConfigurationDescriptor::new(&fallback_complete).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(picked.configuration_value(), 2);
     }
 }
